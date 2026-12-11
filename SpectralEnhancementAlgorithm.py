@@ -1,21 +1,33 @@
 import os
-from qgis.PyQt.QtCore import QCoreApplication
-from qgis.core import (QgsProcessing, 
-                      QgsProcessingAlgorithm, 
-                      QgsProcessingParameterRasterLayer,
-                      QgsProcessingParameterEnum,
-                      QgsProcessingParameterNumber,
-                      QgsProcessingParameterRasterDestination,
-                      QgsProcessingException)
-from qgis.PyQt.QtGui import QIcon
+import traceback
 import numpy as np
 from osgeo import gdal
+from qgis.core import (
+    QgsProcessingAlgorithm,
+    QgsProcessingException,
+    QgsProcessingParameterEnum,
+    QgsProcessingParameterNumber,
+    QgsProcessingParameterRasterDestination,
+    QgsProcessingParameterRasterLayer,
+)
+from qgis.PyQt.QtCore import QCoreApplication
+from qgis.PyQt.QtGui import QIcon
+
+try:
+    import cv2
+    HAS_CV2 = True
+except ImportError:
+    HAS_CV2 = False
+
 
 class SpectralRasterEnhancementAlgorithm(QgsProcessingAlgorithm):
     INPUT_RASTER = 'INPUT_RASTER'
     METHOD = 'METHOD'
-    CUT_PERCENT = 'CUT_PERCENT' 
-    GAMMA = 'GAMMA'             
+    CUT_PERCENT = 'CUT_PERCENT'
+    GAMMA = 'GAMMA'
+    STD_FACTOR = 'STD_FACTOR'
+    CLIP_LIMIT = 'CLIP_LIMIT'
+    OUTPUT_DTYPE = 'OUTPUT_DTYPE'
     OUTPUT_RASTER = 'OUTPUT_RASTER'
 
     def tr(self, string):
@@ -39,182 +51,305 @@ class SpectralRasterEnhancementAlgorithm(QgsProcessingAlgorithm):
     def shortHelpString(self) -> str:
         return self.tr("""
 <h2>Spectral Raster Enhancement Tools</h2>
-<p>This algorithm applies radiometric enhancements to raster layers. It supports both single-band (grayscale) and multi-band (multispectral/RGB) images.</p>
-
-<h3>📁 Input</h3>
+<p>Applies radiometric contrast enhancements independently to each band of single-band or multi-band rasters, outputting a compressed, tiled GeoTIFF.</p>
 <ul>
-  <li><b>Input Raster</b>: Select the raster layer. Works with any raster format supported by GDAL.</li>
+  <li><b>Linear Stretch (Percentile)</b>: Clips extreme percentiles (<i>Cut Percentage</i>) and stretches values across the full target dynamic range.</li>
+  <li><b>Equalization</b>: Flattens the histogram via cumulative distribution mapping.</li>
+  <li><b>Gamma Correction</b>: Non-linear brightness adjustment (<i>Gamma &lt; 1</i> brightens mid-tones, <i>Gamma &gt; 1</i> darkens).</li>
+  <li><b>Standard Deviation Stretch</b>: Stretches values within <i>mean ± k × std</i> (<i>Std Multiplier</i>) across the target range.</li>
+  <li><b>CLAHE</b>: Adaptive local histogram equalization with contrast limiting (<i>CLAHE Clip Limit</i>).</li>
 </ul>
-
-<h3>🛠️ Methods</h3>
-<p><b>Note for Multi-band images:</b> Enhancements are calculated and applied independently to each band to maximize contrast per channel.</p>
-
-<h4>1. Linear Stretch (Percentile)</h4>
-<p>Expands the range of pixel values to utilize the full dynamic range (0-255).</p>
+<h3>Output Data Types</h3>
 <ul>
-  <li><b>Parameter - Cut Percentage (%)</b>: Determines how much of the extreme values (outliers) to ignore. Default: 2%.</li>
+  <li><b>Byte (8-bit)</b>: 0–255 (NoData = 0)</li>
+  <li><b>UInt16 (16-bit)</b>: 0–65535 (NoData = 0)</li>
+  <li><b>Float32 (32-bit)</b>: 0.0–1.0 (NoData = -9999.0)</li>
 </ul>
-
-<h4>2. Equalization</h4>
-<p>Redistributes pixel intensities to flatten the histogram (CDF mapping).</p>
-<ul>
-  <li>Increases local contrast but may alter color balance in RGB composites.</li>
-</ul>
-
-<h4>3. Gamma Correction</h4>
-<p>Non-linear operation to adjust mid-tones brightness.</p>
-<ul>
-  <li><b>Parameter - Gamma Value</b>: 
-    <ul>
-      <li>< 1.0: Brighter image.</li>
-      <li>> 1.0: Darker image.</li>
-    </ul>
-  </li>
-</ul>
-
-<h3>💾 Output</h3>
-<ul>
-  <li><b>Enhanced Image</b>: A new GeoTIFF file (8-bit Byte) containing the enhanced data. Georeference and projection are preserved.</li>
-</ul>
-        """)
+""")
 
     def icon(self):
-        plugin_dir = os.path.dirname(__file__)
-        icon_path = os.path.join(plugin_dir, 'icon.png')
-        return QIcon(icon_path)
+        icon_path = os.path.join(os.path.dirname(__file__), 'icon.png')
+        return QIcon(icon_path) if os.path.exists(icon_path) else QIcon()
 
     def initAlgorithm(self, config=None):
-        self.methods = [self.tr('Linear Stretch (Percentile)'), 
-                        self.tr('Equalization'), 
-                        self.tr('Gamma Correction')]
+        self.methods = [
+            self.tr('Linear Stretch (Percentile)'),
+            self.tr('Equalization'),
+            self.tr('Gamma Correction'),
+            self.tr('Standard Deviation Stretch'),
+            self.tr('CLAHE'),
+        ]
+        self.output_dtypes = [
+            self.tr('Byte (8-bit, 0–255)'),
+            self.tr('UInt16 (16-bit, 0–65535)'),
+            self.tr('Float32 (32-bit, 0.0–1.0)'),
+        ]
 
         self.addParameter(
             QgsProcessingParameterRasterLayer(self.INPUT_RASTER, self.tr('Input Raster'))
         )
         self.addParameter(
-            QgsProcessingParameterEnum(self.METHOD, self.tr('Method'), self.methods, defaultValue=0)
+            QgsProcessingParameterEnum(
+                self.METHOD, self.tr('Method'), self.methods, defaultValue=0
+            )
         )
         self.addParameter(
-            QgsProcessingParameterNumber(self.CUT_PERCENT, self.tr('Cut Percentage (%)'), 
-                                        type=QgsProcessingParameterNumber.Double, minValue=0.0, maxValue=50.0, defaultValue=2.0, optional=True)
+            QgsProcessingParameterNumber(
+                self.CUT_PERCENT,
+                self.tr('Cut Percentage (%) [Linear Stretch]'),
+                type=QgsProcessingParameterNumber.Double,
+                minValue=0.0,
+                maxValue=49.9,
+                defaultValue=2.0,
+                optional=True,
+            )
         )
         self.addParameter(
-            QgsProcessingParameterNumber(self.GAMMA, self.tr('Gamma Value'), 
-                                        type=QgsProcessingParameterNumber.Double, minValue=0.1, maxValue=10.0, defaultValue=1.0, optional=True)
+            QgsProcessingParameterNumber(
+                self.GAMMA,
+                self.tr('Gamma Value [Gamma Correction]'),
+                type=QgsProcessingParameterNumber.Double,
+                minValue=0.1,
+                maxValue=10.0,
+                defaultValue=1.0,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.STD_FACTOR,
+                self.tr('Std Multiplier (k) [Std Dev Stretch]'),
+                type=QgsProcessingParameterNumber.Double,
+                minValue=0.1,
+                maxValue=10.0,
+                defaultValue=2.0,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.CLIP_LIMIT,
+                self.tr('CLAHE Clip Limit [CLAHE]'),
+                type=QgsProcessingParameterNumber.Double,
+                minValue=0.5,
+                maxValue=20.0,
+                defaultValue=2.0,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.OUTPUT_DTYPE,
+                self.tr('Output Data Type'),
+                self.output_dtypes,
+                defaultValue=0,
+            )
         )
         self.addParameter(
             QgsProcessingParameterRasterDestination(self.OUTPUT_RASTER, self.tr('Enhanced Image'))
         )
 
+    def _dtype_spec(self, dtype_index: int):
+        if dtype_index == 0:
+            return gdal.GDT_Byte, np.uint8, 255.0, 0
+        if dtype_index == 1:
+            return gdal.GDT_UInt16, np.uint16, 65535.0, 0
+        if dtype_index == 2:
+            return gdal.GDT_Float32, np.float32, 1.0, -9999.0
+        raise QgsProcessingException(self.tr(f"Unsupported output data type index: {dtype_index}"))
+
+    def _scale_to_target(self, norm_01: np.ndarray, np_dtype, scale_max: float) -> np.ndarray:
+        scaled = np.clip(norm_01, 0.0, 1.0) * scale_max
+        if np.issubdtype(np_dtype, np.floating):
+            return scaled.astype(np_dtype)
+        return np.rint(scaled).astype(np_dtype)
+
+    def _equalize_norm01(self, valid_data: np.ndarray) -> np.ndarray:
+        vmin, vmax = float(valid_data.min()), float(valid_data.max())
+        if vmax <= vmin:
+            return np.zeros_like(valid_data, dtype=np.float64)
+        hist, bin_edges = np.histogram(valid_data, bins=256, range=(vmin, vmax))
+        cdf = hist.cumsum().astype(np.float64)
+        cdf_min = cdf[cdf > 0][0] if np.any(cdf > 0) else 0.0
+        cdf_max = cdf[-1]
+        if cdf_max <= cdf_min:
+            return np.zeros_like(valid_data, dtype=np.float64)
+        cdf_norm = (cdf - cdf_min) / (cdf_max - cdf_min)
+        bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+        return np.interp(valid_data, bin_centers, cdf_norm)
+
+    def _enhance_band(
+        self,
+        valid_data: np.ndarray,
+        method_index: int,
+        cut_percent: float,
+        gamma: float,
+        std_factor: float,
+        clip_limit: float,
+        np_dtype,
+        scale_max: float,
+        feedback,
+    ) -> np.ndarray:
+        if method_index == 0:  # Linear Stretch (Percentile)
+            p_min, p_max = np.percentile(valid_data, [cut_percent, 100.0 - cut_percent])
+            span = p_max - p_min
+            if span <= 0:
+                return np.zeros_like(valid_data, dtype=np_dtype)
+            norm_01 = (np.clip(valid_data, p_min, p_max) - p_min) / span
+            return self._scale_to_target(norm_01, np_dtype, scale_max)
+
+        if method_index == 1:  # Equalization
+            norm_01 = self._equalize_norm01(valid_data)
+            return self._scale_to_target(norm_01, np_dtype, scale_max)
+
+        if method_index == 2:  # Gamma Correction
+            vmin, vmax = float(valid_data.min()), float(valid_data.max())
+            span = vmax - vmin
+            if span <= 0:
+                return np.zeros_like(valid_data, dtype=np_dtype)
+            norm = np.clip((valid_data - vmin) / span, 0.0, 1.0)
+            norm_01 = np.power(norm, 1.0 / gamma)
+            return self._scale_to_target(norm_01, np_dtype, scale_max)
+
+        if method_index == 3:  # Standard Deviation Stretch
+            mean_val = float(np.mean(valid_data))
+            std_val = float(np.std(valid_data))
+            if std_val <= 0:
+                return np.zeros_like(valid_data, dtype=np_dtype)
+            low = mean_val - std_factor * std_val
+            high = mean_val + std_factor * std_val
+            span = high - low
+            if span <= 0:
+                return np.zeros_like(valid_data, dtype=np_dtype)
+            norm_01 = (np.clip(valid_data, low, high) - low) / span
+            return self._scale_to_target(norm_01, np_dtype, scale_max)
+
+        if method_index == 4:  # CLAHE
+            vmin, vmax = float(valid_data.min()), float(valid_data.max())
+            span = vmax - vmin
+            if span <= 0:
+                return np.zeros_like(valid_data, dtype=np_dtype)
+            if not HAS_CV2:
+                feedback.pushWarning(
+                    "OpenCV (cv2) is not available; falling back to global Equalization for CLAHE."
+                )
+                norm_01 = self._equalize_norm01(valid_data)
+                return self._scale_to_target(norm_01, np_dtype, scale_max)
+            base_8bit = np.rint((valid_data - vmin) / span * 255.0).astype(np.uint8)
+            clahe = cv2.createCLAHE(clipLimit=float(clip_limit), tileGridSize=(8, 8))
+            eq_8bit = clahe.apply(base_8bit.reshape(-1, 1)).ravel()
+            norm_01 = eq_8bit.astype(np.float64) / 255.0
+            return self._scale_to_target(norm_01, np_dtype, scale_max)
+
+        raise QgsProcessingException(self.tr(f"Unsupported method index: {method_index}"))
+
     def processAlgorithm(self, parameters, context, feedback):
         raster_layer = self.parameterAsRasterLayer(parameters, self.INPUT_RASTER, context)
+        if not raster_layer:
+            raise QgsProcessingException(self.tr('Invalid input raster layer.'))
+
         method_index = self.parameterAsInt(parameters, self.METHOD, context)
         cut_percent = self.parameterAsDouble(parameters, self.CUT_PERCENT, context)
         gamma = self.parameterAsDouble(parameters, self.GAMMA, context)
+        std_factor = self.parameterAsDouble(parameters, self.STD_FACTOR, context)
+        clip_limit = self.parameterAsDouble(parameters, self.CLIP_LIMIT, context)
+        dtype_index = self.parameterAsInt(parameters, self.OUTPUT_DTYPE, context)
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT_RASTER, context)
 
-        if not raster_layer:
-            raise QgsProcessingException(self.tr('Invalid layer'))
+        gdal_dtype, np_dtype, scale_max, nodata_val = self._dtype_spec(dtype_index)
 
-        raster_path = raster_layer.source()
-        
+        ds = None
+        out_ds = None
         try:
-            ds = gdal.Open(raster_path)
+            ds = gdal.Open(raster_layer.source(), gdal.GA_ReadOnly)
+            if ds is None:
+                raise QgsProcessingException(self.tr("Unable to open raster with GDAL."))
+
             band_count = ds.RasterCount
-            
             if band_count == 0:
-                raise QgsProcessingException("Raster has no bands")
+                raise QgsProcessingException(self.tr("Raster has no bands."))
 
-            feedback.pushInfo(f"Processing {band_count} band(s) with method: {self.methods[method_index]}...")
-
-            # Préparation du raster de sortie avec le même nombre de bandes
-            driver = gdal.GetDriverByName('GTiff')
             cols, rows = ds.RasterXSize, ds.RasterYSize
-            out_ds = driver.Create(output_path, cols, rows, band_count, gdal.GDT_Byte)
+            driver = gdal.GetDriverByName('GTiff')
+            out_ds = driver.Create(
+                output_path,
+                cols,
+                rows,
+                band_count,
+                gdal_dtype,
+                options=['COMPRESS=LZW', 'TILED=YES'],
+            )
+            if out_ds is None:
+                raise QgsProcessingException(self.tr("Unable to create output GeoTIFF."))
+
             out_ds.SetGeoTransform(ds.GetGeoTransform())
             out_ds.SetProjection(ds.GetProjection())
 
-            # Boucle sur chaque bande
+            feedback.pushInfo(
+                f"Processing {band_count} band(s) using '{self.methods[method_index]}' "
+                f"({self.output_dtypes[dtype_index]})..."
+            )
+
             for i in range(1, band_count + 1):
                 if feedback.isCanceled():
-                    break
+                    feedback.pushInfo("Operation canceled by user.")
+                    return {}
 
+                feedback.setProgress((i - 1) / band_count * 100.0)
                 feedback.pushInfo(f"Processing Band {i}/{band_count}...")
-                
+
                 band = ds.GetRasterBand(i)
-                data = band.ReadAsArray().astype(np.float64)
-                
-                nodata = band.GetNoDataValue()
-                if nodata is not None:
-                    mask = (data == nodata)
-                else:
-                    mask = np.zeros_like(data, dtype=bool)
-                
-                valid_data = data[~mask]
-                
-                if valid_data.size == 0:
-                    feedback.pushWarning(f"Band {i} is empty or fully NoData. Skipping.")
+                data = band.ReadAsArray()
+                if data is None:
+                    feedback.pushWarning(f"Band {i} could not be read. Skipping.")
                     continue
 
-                output_data = np.zeros_like(data, dtype=np.uint8)
+                data_f = data.astype(np.float64, copy=False)
+                nodata = band.GetNoDataValue()
 
-                if method_index == 0: # Linear Stretch
-                    # Calcul des percentiles pour cette bande spécifique
-                    p_min = np.percentile(valid_data, cut_percent)
-                    p_max = np.percentile(valid_data, 100 - cut_percent)
-                    
-                    stretched = np.clip(valid_data, p_min, p_max)
-                    stretched = ((stretched - p_min) / (p_max - p_min) * 255).astype(np.uint8)
-                    output_data[~mask] = stretched
+                mask = np.zeros(data_f.shape, dtype=bool)
+                if nodata is not None:
+                    mask |= (
+                        np.isclose(data_f, nodata)
+                        if np.issubdtype(data_f.dtype, np.floating)
+                        else (data_f == nodata)
+                    )
+                mask |= ~np.isfinite(data_f)
 
-                elif method_index == 1: # Equalization
-                    # Histogramme et CDF spécifiques à cette bande
-                    hist, bins = np.histogram(valid_data.flatten(), bins=256, range=(valid_data.min(), valid_data.max()))
-                    cdf = hist.cumsum()
-                    cdf_min = cdf.min()
-                    cdf_max = cdf.max()
-                    
-                    if cdf_max > cdf_min:
-                        cdf = (cdf - cdf_min) * 255 / (cdf_max - cdf_min)
-                    else:
-                        cdf = np.zeros_like(cdf)
-                    cdf = cdf.astype(np.uint8)
-                    
-                    bins_center = (bins[:-1] + bins[1:]) / 2
-                    equalized = np.interp(valid_data.flatten(), bins_center, cdf).reshape(valid_data.shape).astype(np.uint8)
-                    output_data[~mask] = equalized
+                valid_data = data_f[~mask]
+                output_data = np.full(data_f.shape, nodata_val, dtype=np_dtype)
 
-                elif method_index == 2: # Gamma Correction
-                    min_val = valid_data.min()
-                    max_val = valid_data.max()
-                    range_val = max_val - min_val
-                    
-                    if range_val == 0:
-                        norm = np.zeros_like(valid_data)
-                    else:
-                        norm = (valid_data - min_val) / range_val
-                    
-                    gamma_corrected = np.power(norm, 1.0 / gamma)
-                    output_data[~mask] = (gamma_corrected * 255).astype(np.uint8)
+                if valid_data.size == 0:
+                    feedback.pushWarning(f"Band {i} contains only NoData/invalid pixels.")
+                else:
+                    output_data[~mask] = self._enhance_band(
+                        valid_data,
+                        method_index,
+                        cut_percent,
+                        gamma,
+                        std_factor,
+                        clip_limit,
+                        np_dtype,
+                        scale_max,
+                        feedback,
+                    )
 
-                output_data[mask] = 0
-
-                # Écriture de la bande traitée
                 out_band = out_ds.GetRasterBand(i)
                 out_band.WriteArray(output_data)
-                out_band.SetNoDataValue(0)
-                # Libération de la mémoire pour la bande écrite
+                out_band.SetNoDataValue(float(nodata_val))
                 out_band.FlushCache()
-            
-            # Fermeture propre des datasets
-            out_ds = None
-            ds = None
-            feedback.pushInfo("✅ Complete")
 
+            feedback.setProgress(100.0)
+            feedback.pushInfo("✅ Complete.")
+
+        except QgsProcessingException:
+            raise
         except Exception as e:
             feedback.reportError(f"Error: {str(e)}")
-            import traceback
             feedback.pushInfo(traceback.format_exc())
             return {}
+        finally:
+            out_ds = None
+            ds = None
 
         return {self.OUTPUT_RASTER: output_path}
