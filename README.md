@@ -1,15 +1,17 @@
-# Histogram_Raster_Enhancement
-This algorithm applies radiometric enhancements to raster layers. It supports both single-band (grayscale) and multi-band (multispectral/RGB) images to improve visual interpretation and contrast
-<h3>🛠️ Methods</h3>
+# Spectral Raster Enhancement
 
-Note for Multi-band images: Enhancements are calculated and applied independently to each band to maximize contrast per channel
+A QGIS Processing plugin for radiometric contrast enhancement on single-band and multi-band raster layers. Each band is processed independently and exported as a tiled, LZW-compressed GeoTIFF while preserving georeferencing and projection.
 
-<h4>1. Linear Stretch (Percentile)</h4>
-<p>Expands the range of pixel values to utilize the full dynamic range (0-255) by excluding outliers.</p>
+## Enhancement Methods
 
-<h4>2. Equalization</h4>
-<p>Redistributes pixel intensities so that they are as uniform as possible (histogram flattening).</p>
+* **Linear Stretch (Percentile)**: Clips extreme tail values according to *Cut Percentage* and stretches the remaining range across the target dynamic range.
+* **Equalization**: Redistributes pixel intensities using the cumulative distribution function (CDF) to flatten the histogram.
+* **Gamma Correction**: Applies a non-linear power transformation (`gamma < 1` brightens mid-tones, `gamma > 1` darkens).
+* **Standard Deviation Stretch**: Stretches pixel values within `mean ± k × std` (`Std Multiplier`) across the target dynamic range.
+* **CLAHE**: Applies Contrast Limited Adaptive Histogram Equalization to enhance local contrast (`CLAHE Clip Limit`).
 
-<h4>3. Gamma Correction</h4>
-<p>Non-linear operation to adjust mid-tones brightness.</p>
-<ul>
+## Output Data Types
+
+* **Byte (8-bit)**: `0–255` (`NoData = 0`)
+* **UInt16 (16-bit)**: `0–65535` (`NoData = 0`)
+* **Float32 (32-bit)**: `0.0–1.0` (`NoData = -9999.0`)
