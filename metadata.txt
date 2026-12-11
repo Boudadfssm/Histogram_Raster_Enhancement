@@ -1,5 +1,3 @@
-Ini, TOML
-
 [general]
 name=Spectral Raster Enhancement
 qgisMinimumVersion=3.22
