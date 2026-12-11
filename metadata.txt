@@ -1,13 +1,13 @@
 [general]
 name=Spectral Raster Enhancement
-qgisMinimumVersion=3.0
+qgisMinimumVersion=3.22
 description=Spectral Enhancement and Histogram Adjustment for Raster Layers (Single and Multi-band)
 
-version=0.3
+version=0.4
 author=B.Boudad
 email=brahimbd@gmail.com
 
-about=This plugin provides tools for Linear Stretch, Histogram Equalization, and Gamma Correction on raster images. Supports both single-band and multi-band rasters.
+about=This plugin provides tools for Linear Stretch, Histogram Equalization, Gamma Correction, Standard Deviation Stretch, and CLAHE on raster images. Supports both single-band and multi-band rasters with configurable output data types (Byte, UInt16, Float32).
 
 tracker=https://github.com/Boudadfssm/Histogram_Raster_Enhancement
 repository=https://github.com/Boudadfssm/Histogram_Raster_Enhancement
@@ -21,4 +21,4 @@ deprecated=False
 
 server=False
 
-tags=raster,enhancement,histogram,gamma,remote sensing,multispectral
+tags=raster,enhancement,histogram,gamma,clahe,remote sensing,multispectral
