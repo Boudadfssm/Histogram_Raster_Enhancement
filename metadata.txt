@@ -1,6 +1,9 @@
+Ini, TOML
+
 [general]
 name=Spectral Raster Enhancement
 qgisMinimumVersion=3.22
+qgisMaximumVersion=4.99
 description=Spectral Enhancement and Histogram Adjustment for Raster Layers (Single and Multi-band)
 
 version=0.4
